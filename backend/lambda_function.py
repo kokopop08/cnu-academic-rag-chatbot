@@ -22,10 +22,15 @@ DEFAULT_CHAT_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
 
 EMBED_DIMENSIONS = 1024
 EMBED_NORMALIZE = True
-VECTOR_TOP_K = 5
+VECTOR_TOP_K = 8
+SUB_QUERY_TOP_K = 6
+MAX_SUB_QUERIES = 3
+SUB_QUERY_MIN_LEN = 6
+MAX_CHUNKS_PER_SOURCE = 3
+MAX_CONTEXT_CHUNKS = 7
 EVIDENCE_DISTANCE_THRESHOLD = 0.80
 SOURCE_DISTANCE_THRESHOLD = 0.78
-MAX_SOURCES = 4
+MAX_SOURCES = 5
 SNIPPET_MAX_LEN = 140
 CHAT_TEMPERATURE = 0.1
 CHAT_MAX_TOKENS = 1024
@@ -51,6 +56,18 @@ CORS_HEADERS = {
 }
 
 _CHUNK_HEADER_RE = re.compile(r"^\[문서:\s*[^\]]*\]\s*\n?")
+_SUB_QUERY_SPLIT_RE = re.compile(
+    r"(?:"
+    r"(?:\s*[,.?!;]\s*|\s+)(?:그리고|및|또한)(?:\s*,\s*|\s+)"
+    r"|"
+    r"\s*(?:이랑|랑|하고)(?:\s*,\s*|\s+)"
+    r"|"
+    r"\s*(?:(?<!\d),|,(?!\d))\s*"
+    r"|"
+    r"\s*;\s*"
+    r")"
+)
+_LEADING_CONJUNCTION_RE = re.compile(r"^(?:그리고|및|또한)\s+")
 
 
 def _get_env(name: str, default: str) -> str:
@@ -235,6 +252,36 @@ def _make_snippet(chunk_text: str, max_len: int = SNIPPET_MAX_LEN) -> str:
     return compact[: max_len - 3].rstrip() + "..."
 
 
+def _split_sub_queries(question: str) -> list[str]:
+    """복합 질문을 분해해 [원본 전체 질문, 하위 질문1, ...] 검색 쿼리 목록을 반환합니다."""
+    cleaned = re.sub(r"\s+", " ", (question or "")).strip()
+    if not cleaned:
+        return []
+
+    raw_parts = _SUB_QUERY_SPLIT_RE.split(cleaned)
+    if len(raw_parts) < 2:
+        return [cleaned]
+
+    sub_queries: list[str] = []
+    seen: set[str] = {cleaned}
+    for part in raw_parts:
+        candidate = _LEADING_CONJUNCTION_RE.sub("", part.strip()).strip(" ,;·/")
+        candidate = re.sub(r"\s+", " ", candidate).strip()
+        if len(candidate) < SUB_QUERY_MIN_LEN:
+            continue
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        sub_queries.append(candidate)
+        if len(sub_queries) >= MAX_SUB_QUERIES:
+            break
+
+    if len(sub_queries) < 2:
+        return [cleaned]
+
+    return [cleaned, *sub_queries]
+
+
 def _embed_question(
     bedrock_client: Any,
     question: str,
@@ -293,12 +340,122 @@ def _query_similar_vectors(
     )
 
 
-def _build_context(vectors: list[dict[str, Any]]) -> str:
-    """검색된 상위 청크들을 [참고 문서 N: 파일명 - 페이지] 형식으로 조합합니다."""
-    blocks: list[str] = []
-    for item in vectors:
+def _vector_dedup_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    """벡터 병합 시 중복 판별 키(기본: 벡터 key, 부재 시 메타데이터 기반 폴백)를 반환합니다."""
+    vector_key = item.get("key")
+    if vector_key is not None and str(vector_key).strip():
+        return ("key", str(vector_key).strip())
+
+    metadata = item.get("metadata") or {}
+    return (
+        "meta",
+        str(metadata.get("source") or "").strip(),
+        _format_page(metadata.get("page")),
+        metadata.get("chunk_index"),
+        str(metadata.get("text") or "").strip(),
+    )
+
+
+def _merge_vector_results(
+    result_sets: list[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """여러 검색 결과를 벡터 key 기준으로 중복 제거(최소 distance 유지)하여 distance 오름차순으로 병합합니다."""
+    best_by_key: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+
+    for vectors in result_sets:
+        for item in vectors:
+            dedup_key = _vector_dedup_key(item)
+            distance = _extract_distance(item)
+            sort_dist = distance if distance is not None else float("inf")
+
+            existing = best_by_key.get(dedup_key)
+            if existing is None or sort_dist < existing[0]:
+                best_by_key[dedup_key] = (sort_dist, item)
+
+    merged = sorted(best_by_key.values(), key=lambda pair: pair[0])
+    return [item for _, item in merged]
+
+
+def _retrieve_vectors(
+    bedrock_client: Any,
+    s3vectors_client: Any,
+    embed_model_id: str,
+    vector_bucket: str,
+    vector_index: str,
+    search_queries: list[str],
+) -> list[dict[str, Any]]:
+    """단일/복합 검색 쿼리를 임베딩 및 벡터 검색한 뒤 벡터 key 기준으로 병합합니다."""
+    if not search_queries:
+        return []
+
+    top_k = SUB_QUERY_TOP_K if len(search_queries) > 1 else VECTOR_TOP_K
+    result_sets: list[list[dict[str, Any]]] = []
+    for query_text in search_queries:
+        query_embedding = _embed_question(bedrock_client, query_text, embed_model_id)
+        results = _query_similar_vectors(
+            s3vectors_client=s3vectors_client,
+            vector_bucket=vector_bucket,
+            vector_index=vector_index,
+            query_embedding=query_embedding,
+            top_k=top_k,
+        )
+        result_sets.append(results)
+
+    return _merge_vector_results(result_sets)
+
+
+def _select_context_vectors(
+    vectors: list[dict[str, Any]],
+    max_per_source: int = MAX_CHUNKS_PER_SOURCE,
+    max_chunks: int = MAX_CONTEXT_CHUNKS,
+) -> list[dict[str, Any]]:
+    """distance 오름차순으로 정렬하고 동일 문서당 최대 max_per_source개, 총 최대 max_chunks개를 선별합니다."""
+    ranked = sorted(
+        vectors,
+        key=lambda item: (
+            _extract_distance(item)
+            if _extract_distance(item) is not None
+            else float("inf")
+        ),
+    )
+
+    selected: list[dict[str, Any]] = []
+    source_counts: dict[str, int] = {}
+
+    for item in ranked:
         metadata = item.get("metadata") or {}
-        source = str(metadata.get("source") or "알 수 없는 문서").strip()
+        body_text = _strip_chunk_header(str(metadata.get("text") or ""))
+        if not body_text:
+            continue
+
+        source = str(metadata.get("source") or "알 수 없는 문서").strip() or "알 수 없는 문서"
+        current_count = source_counts.get(source, 0)
+        if current_count >= max_per_source:
+            continue
+
+        source_counts[source] = current_count + 1
+        selected.append(item)
+        if len(selected) >= max_chunks:
+            break
+
+    return selected
+
+
+def _build_context(
+    vectors: list[dict[str, Any]],
+    max_per_source: int = MAX_CHUNKS_PER_SOURCE,
+    max_chunks: int = MAX_CONTEXT_CHUNKS,
+) -> str:
+    """다양성이 확보된 상위 청크들을 [참고 문서 N: 파일명 - 페이지] 형식으로 조합합니다."""
+    selected_vectors = _select_context_vectors(
+        vectors,
+        max_per_source=max_per_source,
+        max_chunks=max_chunks,
+    )
+    blocks: list[str] = []
+    for item in selected_vectors:
+        metadata = item.get("metadata") or {}
+        source = str(metadata.get("source") or "알 수 없는 문서").strip() or "알 수 없는 문서"
         page = _format_page(metadata.get("page")) or "?"
         page_label = page if page.endswith("페이지") else f"{page}페이지"
         body_text = _strip_chunk_header(str(metadata.get("text") or ""))
@@ -348,7 +505,7 @@ def _build_sources(
     distance_threshold: float = SOURCE_DISTANCE_THRESHOLD,
     max_sources: int = MAX_SOURCES,
 ) -> list[dict[str, Any]]:
-    """중복 출처(file_name+page)를 제거하고 distance <= 0.78 위주로 최대 4개 출처를 정리합니다."""
+    """중복 출처(file_name+page)를 제거하고 distance <= 0.78 기준(없으면 <= 0.80 폴백)으로 최대 5개 출처를 정리합니다."""
     ranked = sorted(
         vectors,
         key=lambda item: (
@@ -410,12 +567,14 @@ def _log_chat_result(
     grounded: bool,
     started_at: float,
     reason: str | None = None,
+    sub_queries_count: int = 1,
 ) -> None:
     """CloudWatch 로그 확인용 구조화 로그를 출력합니다."""
     elapsed_ms = round((time.perf_counter() - started_at) * 1000, 1)
     log_entry: dict[str, Any] = {
         "event": "chat_completed",
         "question": question,
+        "sub_queries_count": sub_queries_count,
         "retrieved_docs": retrieved_count,
         "min_distance": round(min_distance, 4) if min_distance is not None else None,
         "grounded": grounded,
@@ -427,7 +586,7 @@ def _log_chat_result(
 
 
 def _handle_chat(event: dict[str, Any]) -> dict[str, Any]:
-    """POST /chat: 질문 임베딩 -> S3 Vectors 검색 -> 근거 필터 -> Converse 답변 생성."""
+    """POST /chat: 질문 분해/임베딩 -> S3 Vectors 검색/병합 -> 근거 필터 -> 다양성 선별 -> Converse 답변 생성."""
     started_at = time.perf_counter()
     question, error_msg = _parse_chat_request(event)
     if error_msg or not question:
@@ -439,23 +598,25 @@ def _handle_chat(event: dict[str, Any]) -> dict[str, Any]:
     embed_model_id = _get_env("EMBED_MODEL_ID", DEFAULT_EMBED_MODEL_ID)
     chat_model_id = _get_env("CHAT_MODEL_ID", DEFAULT_CHAT_MODEL_ID)
 
+    sub_queries_count = 0
     retrieved_count = 0
     min_distance: float | None = None
 
     try:
+        # 단계 1 & 2: 복합 질문 분해 -> 임베딩 -> 벡터 검색 및 key 기준 병합
+        search_queries = _split_sub_queries(question)
+        sub_queries_count = len(search_queries)
+
         bedrock_client = boto3.client("bedrock-runtime", region_name=region)
         s3vectors_client = boto3.client("s3vectors", region_name=region)
 
-        # 단계 1: 질문 임베딩
-        query_embedding = _embed_question(bedrock_client, question, embed_model_id)
-
-        # 단계 2: 벡터 검색
-        vectors = _query_similar_vectors(
+        vectors = _retrieve_vectors(
+            bedrock_client=bedrock_client,
             s3vectors_client=s3vectors_client,
+            embed_model_id=embed_model_id,
             vector_bucket=vector_bucket,
             vector_index=vector_index,
-            query_embedding=query_embedding,
-            top_k=VECTOR_TOP_K,
+            search_queries=search_queries,
         )
         retrieved_count = len(vectors)
         distances = [d for d in (_extract_distance(v) for v in vectors) if d is not None]
@@ -470,11 +631,13 @@ def _handle_chat(event: dict[str, Any]) -> dict[str, Any]:
                 grounded=False,
                 started_at=started_at,
                 reason="distance_filter",
+                sub_queries_count=sub_queries_count,
             )
             return _build_response(200, _no_evidence_payload())
 
-        # 단계 4: 근거 기반 답변 생성
-        context_text = _build_context(vectors)
+        # 단계 4: 컨텍스트 다양성 확보(문서당 최대 3개, 총 최대 7개) 후 근거 기반 답변 생성
+        context_vectors = _select_context_vectors(vectors)
+        context_text = _build_context(context_vectors)
         if not context_text:
             _log_chat_result(
                 question=question,
@@ -483,6 +646,7 @@ def _handle_chat(event: dict[str, Any]) -> dict[str, Any]:
                 grounded=False,
                 started_at=started_at,
                 reason="empty_context",
+                sub_queries_count=sub_queries_count,
             )
             return _build_response(200, _no_evidence_payload())
 
@@ -502,16 +666,18 @@ def _handle_chat(event: dict[str, Any]) -> dict[str, Any]:
                 grounded=False,
                 started_at=started_at,
                 reason="llm_no_evidence",
+                sub_queries_count=sub_queries_count,
             )
             return _build_response(200, _no_evidence_payload())
 
-        sources = _build_sources(vectors)
+        sources = _build_sources(context_vectors)
         _log_chat_result(
             question=question,
             retrieved_count=retrieved_count,
             min_distance=min_distance,
             grounded=True,
             started_at=started_at,
+            sub_queries_count=sub_queries_count,
         )
         return _build_response(
             200,
@@ -528,6 +694,7 @@ def _handle_chat(event: dict[str, Any]) -> dict[str, Any]:
                 {
                     "event": "chat_error",
                     "question": question,
+                    "sub_queries_count": sub_queries_count,
                     "retrieved_docs": retrieved_count,
                     "min_distance": round(min_distance, 4) if min_distance is not None else None,
                     "grounded": False,
